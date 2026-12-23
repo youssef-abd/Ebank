@@ -1,6 +1,6 @@
 # 🏦 eBank - Plateforme Bancaire Digitale (Spring Boot & React)
 
-![Status](https://img.shields.io/badge/Status-Completed-success) ![Java](https://img.shields.io/badge/Backend-Spring%20Boot%203-green) ![React](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-blue) ![Database](https://img.shields.io/badge/Database-MySQL-orange)
+[![CI](https://github.com/youssef-abd/Ebank/actions/workflows/ci.yml/badge.svg)](https://github.com/youssef-abd/Ebank/actions/workflows/ci.yml) ![Status](https://img.shields.io/badge/Status-Completed-success) ![Java](https://img.shields.io/badge/Backend-Spring%20Boot%203-green) ![React](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-blue) ![Database](https://img.shields.io/badge/Database-MySQL-orange)
 
 ## 📋 Présentation du Projet
 eBank est une application bancaire Full Stack robuste et sécurisée. Elle permet à une banque de digitaliser ses services via deux interfaces distinctes : un **Portail Agent** pour la gestion de la clientèle et des comptes, et un **Espace Client** pour la consultation de solde et les virements.
@@ -20,7 +20,7 @@ Le projet a été conçu en respectant les principes d'architecture logicielle m
 *   **Tableau de Bord Personnel** :
     *   Visualisation du Solde en temps réel.
     *   Historique des dernières opérations (Débit/Crédit) avec pagination.
-*   **Virements Internes/Externes** : Module de virement sécurisé avec vérification de provision atomique.
+*   **Virements entre comptes eBank** : vérification du titulaire et du solde sous verrou, transaction atomique, idempotence (voir la section « Garanties du virement »).
 *   **Sécurité** : Gestion de session JWT avec expiration automatique (1h).
 
 ---
@@ -32,7 +32,7 @@ Le projet a été conçu en respectant les principes d'architecture logicielle m
 *   **Sécurité :** Spring Security 6, JJWT (JSON Web Token) 0.12.3
 *   **Data :** Spring Data JPA, Hibernate, MySQL 8
 *   **Outils :** Lombok (Boilerplate reduction), ModelMapper (DTO Mapping)
-*   **Tests :** JUnit 5, Mockito
+*   **Tests :** JUnit 5, Mockito, tests d'intégration sur H2 (dont tests de concurrence), CI GitHub Actions
 
 ### Frontend (`ebank-frontend`)
 *   **Core :** React 18, Vite (Build tool ultra-rapide)
@@ -42,32 +42,40 @@ Le projet a été conçu en respectant les principes d'architecture logicielle m
 
 ---
 
-## �️ Failure Scenarios & Guarantees
+## 🛡️ Garanties du virement
 
-Cette section détaille la robustesse technique de l'application face aux erreurs critiques.
+Chaque garantie ci-dessous est vérifiée par un test d'intégration (`VirementIntegrationTest`, base H2 réelle, sans mock), exécuté à chaque push par la CI.
 
-### 1. Atomicité des Virements
-Chaque mouvement d'argent est protégé par une frontière `@Transactional` explicite. 
-- **Garantie** : Si le système plante entre le débit du compte A et le crédit du compte B, la base de données effectue un **rollback** automatique.
-- **Résultat** : Aucun solde n'est mis à jour tant que l'intégralité de l'opération (débit, crédit, traçabilité, audit) n'a pas réussi.
+### 1. Seul le titulaire débite son compte
+Le service vérifie que l'utilisateur connecté est le titulaire du compte source (HTTP 403 sinon). Le même contrôle protège la consultation du solde et de l'historique.
 
-### 2. Protection contre les Doubles Débits (Idempotence)
-Le module de virement accepte un header `Idempotency-Key`.
-- **Garantie** : Si une requête est renvoyée (retry) avec la même clé après un timeout réseau, le système détecte le doublon.
-- **Résultat** : Le virement n'est exécuté qu'une seule fois, et la réponse originale est retournée au client.
+### 2. Atomicité
+Débit, crédit, historique et audit sont écrits dans une seule transaction (`@Transactional`) : si une étape échoue, rien n'est enregistré.
 
-### 3. Piste d'Audit Immuable
-Toutes les actions sensibles (création de compte, transfert) génèrent un `AuditLog` en base de données.
-- **Garantie** : Le log est écrit dans la même transaction que l'acte métier.
-- **Résultat** : Si l'action bancaire est enregistrée, la preuve de "qui a fait quoi" l'est également, de manière indissociable.
+### 3. Pas de découvert sous charge
+Les deux comptes sont lus avec un verrou pessimiste (`SELECT ... FOR UPDATE`) : deux virements simultanés sur le même compte passent l'un après l'autre et le second voit le solde à jour.
+*Test : 20 virements de 200 lancés en même temps sur un compte de 3000 → exactement 15 passent, solde final 0.*
 
-### 4. Limitations Actuelles (Non supporté)
-- **Transactions Distribuées** : Ce projet utilise une base unique. Dans une architecture microservices avec plusieurs bases, un pattern *Saga* ou *TCC* serait nécessaire.
-- **Verrouillage Distribué** : Les accès concurrents massifs sur un même compte reposent sur le locking JPA standard. Pour une échelle mondiale, un verrouillage distribué (type Redis/Redlock) serait préférable.
+### 4. Pas d'interblocage
+Les comptes sont toujours verrouillés dans le même ordre (RIB croissant), quel que soit le sens du virement : A→B et B→A simultanés ne peuvent pas s'attendre mutuellement.
+*Test : virements croisés en parallèle, tous réussis, total conservé (avec l'ancien ordre « source d'abord », la base détecte un deadlock).*
+
+### 5. Idempotence (header `Idempotency-Key`)
+- Un renvoi avec la même clé (après un timeout réseau, par exemple) rejoue la réponse enregistrée : le compte n'est débité qu'une fois. Le frontend garde la même clé tant que l'utilisateur réessaie le même virement.
+- La clé est propre à chaque client, et liée à une empreinte SHA-256 du virement : réutiliser une clé pour un autre montant ou un autre destinataire renvoie HTTP 409.
+- La clé est réservée en base **avant** de toucher aux soldes, dans la même transaction : une requête concurrente avec la même clé bloque sur la clé primaire puis échoue au lieu de payer deux fois, et le contrôleur rejoue la réponse. Si le virement échoue, la réservation est annulée avec lui.
+
+### Limites connues
+- **Base unique** : avec plusieurs bases (microservices), il faudrait un pattern *Saga* ou un *outbox*.
+- **Audit des échecs** : l'audit est écrit dans la transaction métier, donc une tentative refusée (solde insuffisant, compte d'un autre client) n'est pas tracée. Il faudrait un journal dans une transaction séparée (`REQUIRES_NEW`).
+- **Comptes très sollicités** : le verrou sérialise les virements d'un même compte ; c'est voulu pour la cohérence, mais limite le débit sur un compte unique.
+- **Idempotence concurrente** : le cas « deux requêtes identiques au même instant » repose sur la contrainte de clé primaire ; les tests couvrent le renvoi séquentiel, pas ce cas précis.
+- **RIB** : seul le format est validé (24 caractères), pas la clé de contrôle.
+- **Jeton JWT** stocké dans le `localStorage` du navigateur : simple, mais exposé en cas de faille XSS (un cookie `HttpOnly` serait plus sûr).
 
 ---
 
-## �🚀 Installation et Lancement
+## 🚀 Installation et Lancement
 
 ### Prérequis
 *   **Java JDK 17+**
@@ -110,14 +118,14 @@ DB_PASSWORD=votre_mot_de_passe_mysql
 MAIL_USERNAME=votre.email@gmail.com
 MAIL_PASSWORD=votre_mot_de_passe_application_gmail
 
-# Configuration JWT (Générez une clé aléatoire de 64 caractères minimum)
-JWT_SECRET=***REMOVED***
+# Clé JWT : à générer (Base64, au moins 32 octets), voir ci-dessous
+JWT_SECRET=
 ```
 
 **Notes :**
 *   Pour `MAIL_PASSWORD`, vous devez générer un **"Mot de passe d'application"** depuis votre compte Google (Sécurité → Validation en deux étapes → Mots de passe des applications).
-*   Si vous ne configurez pas SMTP, les identifiants des nouveaux clients seront affichés dans la console du backend.
-*   Pour `JWT_SECRET`, vous pouvez garder la valeur par défaut ou générer une nouvelle clé aléatoire.
+*   Le mot de passe d'un nouveau client lui est envoyé **uniquement par email** (il n'est jamais écrit dans les logs) : sans SMTP configuré, le client ne peut pas se connecter.
+*   Pour `JWT_SECRET`, générez votre propre clé, par exemple `openssl rand -base64 48`. Ne réutilisez jamais une clé d'exemple trouvée en ligne.
 
 ### 4. Lancement du Backend
 ```bash
@@ -146,11 +154,12 @@ Connectez-vous avec cet agent pour créer vos premiers clients !
 
 ---
 
-## 🧪 Lancer les Tests Unitaires
+## 🧪 Lancer les Tests
 ```bash
 cd ebank-backend
 mvn test
 ```
+Les tests n'ont besoin ni de MySQL ni du fichier `.env` : ils tournent sur une base H2 en mémoire (mode MySQL) avec une clé JWT aléatoire. La CI GitHub Actions lance ces tests et le build du frontend à chaque push.
 
 ---
 
