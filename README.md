@@ -43,7 +43,6 @@ Données de démonstration fictives.
 
 ![Architecture : du navigateur à MySQL](docs/architecture.svg)
 
-*Diagramme généré avec [Archify](https://github.com/tt-a1i/archify) à partir du code source.*
 
 ### Backend (`ebank-backend`)
 *   **Core :** Java 17, Spring Boot 3.2.0
