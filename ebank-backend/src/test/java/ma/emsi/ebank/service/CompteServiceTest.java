@@ -34,6 +34,9 @@ class CompteServiceTest {
     @Mock
     private ModelMapper modelMapper;
 
+    @Mock
+    private AuditService auditService;
+
     @InjectMocks
     private CompteService compteService;
 
