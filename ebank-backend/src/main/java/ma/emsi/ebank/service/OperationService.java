@@ -19,9 +19,20 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import ma.emsi.ebank.exception.AccountAccessDeniedException;
+import ma.emsi.ebank.exception.IdempotencyConflictException;
+import ma.emsi.ebank.exception.ResourceNotFoundException;
+import ma.emsi.ebank.exception.TransferRejectedException;
+
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 @Service
@@ -36,78 +47,103 @@ public class OperationService {
     private final AuditService auditService;
     private final ModelMapper modelMapper;
     
+    static final String VIREMENT_OK = "Virement effectué avec succès";
+    private static final int IDEMPOTENCY_KEY_MAX_LENGTH = 100;
+
     /**
-     * Effectue un virement entre deux comptes bancaires avec support d'idempotence.
-     * Si une idempotencyKey est fournie, on vérifie si elle a déjà été traitée.
-     * Cela évite de débiter deux fois le client si sa connexion saute après l'envoi
-     * de la requête mais avant la réception de la réponse.
+     * Effectue un virement avec support d'idempotence (header Idempotency-Key).
+     * Si la connexion du client saute après l'envoi mais avant la réponse, il renvoie
+     * la même clé : le virement n'est exécuté qu'une fois et la réponse est rejouée.
+     *
+     * La clé est réservée AVANT de toucher aux soldes, dans la même transaction.
+     * Une requête concurrente avec la même clé bloque sur la clé primaire jusqu'au commit,
+     * puis échoue sur un doublon (DataIntegrityViolationException, rattrapée par le
+     * contrôleur qui rejoue la réponse) au lieu de débiter une seconde fois.
+     * Si le virement échoue, le rollback efface aussi la réservation : la clé reste utilisable.
      */
     @Transactional(rollbackFor = Exception.class)
     public String effectuerVirementIdempotent(VirementRequest request, String idempotencyKey) {
-        // Design: Idempotence Strategy
-        // 1. Si pas de clé, on traite normalement (non-idempotent)
-        // 2. Si clé présente, on vérifie en DB
-        // 3. Si trouvée, on retourne la réponse mémorisée
-        // 4. Si nouvelle, on exécute et on mémorise le succès
-        
-        if (idempotencyKey != null) {
-            var existing = idempotencyRepository.findById(idempotencyKey);
-            if (existing.isPresent()) {
-                log.info("Clé d'idempotence détectée: {}. Retour de la réponse mémorisée.", idempotencyKey);
-                return existing.get().getResponseBody();
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            effectuerVirement(request);
+            return VIREMENT_OK;
+        }
+        if (idempotencyKey.length() > IDEMPOTENCY_KEY_MAX_LENGTH) {
+            throw new TransferRejectedException("Clé d'idempotence trop longue");
+        }
+
+        String storageKey = storageKey(idempotencyKey);
+        String fingerprint = fingerprint(request);
+
+        var existing = idempotencyRepository.findById(storageKey);
+        if (existing.isPresent()) {
+            IdempotentRequest saved = existing.get();
+            if (saved.getExpiresAt().isAfter(LocalDateTime.now())) {
+                log.info("Clé d'idempotence déjà traitée : réponse rejouée");
+                return replay(saved, fingerprint);
             }
+            // Clé expirée (plus de 24 h) : on la libère avant de la réutiliser
+            idempotencyRepository.delete(saved);
+            idempotencyRepository.flush();
         }
 
-        // Exécution du virement (logique existante encapsulée)
+        idempotencyRepository.saveAndFlush(IdempotentRequest.builder()
+                .idempotencyKey(storageKey)
+                .requestHash(fingerprint)
+                .responseBody(VIREMENT_OK)
+                .statusCode(200)
+                .expiresAt(LocalDateTime.now().plusDays(1))
+                .build());
+
         effectuerVirement(request);
+        return VIREMENT_OK;
+    }
 
-        String successMessage = "Virement effectué avec succès";
-
-        // Mémorisation de la clé pour 24 heures
-        if (idempotencyKey != null) {
-            IdempotentRequest ir = IdempotentRequest.builder()
-                    .idempotencyKey(idempotencyKey)
-                    .responseBody(successMessage)
-                    .statusCode(200)
-                    .expiresAt(LocalDateTime.now().plusDays(1))
-                    .build();
-            idempotencyRepository.save(ir);
-        }
-
-        return successMessage;
+    /**
+     * Relit la réponse mémorisée pour une clé, après un conflit de clé primaire causé
+     * par une requête concurrente portant la même clé. Vide si la clé n'existe pas
+     * (le conflit avait alors une autre cause).
+     */
+    @Transactional(readOnly = true)
+    public Optional<String> rejouerReponse(VirementRequest request, String idempotencyKey) {
+        return idempotencyRepository.findById(storageKey(idempotencyKey))
+                .map(saved -> replay(saved, fingerprint(request)));
     }
 
     @Transactional(rollbackFor = Exception.class)
     public void effectuerVirement(VirementRequest request) {
         try {
-            // Utilisation du verrouillage pessimiste (PESSIMISTIC_WRITE)
-            // Cela garantit que si deux virements concurrents touchent le même compte,
-            // ils seront traités l'un après l'autre, évitant les "lost updates" ou
-            // les dépassements de solde non détectés.
-            
-            // Récupérer le compte source avec verrou
-            CompteBancaire compteSource = compteRepository.findByRibWithLock(request.getRibSource())
-                    .orElseThrow(() -> new RuntimeException("Compte source non trouvé"));
-            
+            if (request.getRibSource().equals(request.getRibDestinataire())) {
+                throw new TransferRejectedException("Le compte source et le compte destinataire doivent être différents");
+            }
+
+            // Verrouillage pessimiste (SELECT ... FOR UPDATE) des deux comptes, toujours dans
+            // le même ordre (RIB croissant) quel que soit le sens du virement.
+            // Sans cet ordre fixe, A->B et B->A simultanés peuvent chacun tenir un verrou
+            // et attendre l'autre : interblocage (deadlock).
+            boolean sourceFirst = request.getRibSource().compareTo(request.getRibDestinataire()) < 0;
+            CompteBancaire premier = lockAccount(sourceFirst ? request.getRibSource() : request.getRibDestinataire(), sourceFirst);
+            CompteBancaire second = lockAccount(sourceFirst ? request.getRibDestinataire() : request.getRibSource(), !sourceFirst);
+            CompteBancaire compteSource = sourceFirst ? premier : second;
+            CompteBancaire compteDestinataire = sourceFirst ? second : premier;
+
+            // Seul le titulaire du compte source peut en débiter l'argent
+            verifierTitulaire(compteSource);
+
             // RG_11: Vérifier que le compte n'est pas bloqué ou clôturé
             if (compteSource.getStatut() != StatutCompte.OUVERT) {
-                throw new RuntimeException("Le compte est " + compteSource.getStatut().name().toLowerCase());
+                throw new TransferRejectedException("Le compte est " + compteSource.getStatut().name().toLowerCase());
             }
-            
-            // RG_12: Vérifier que le solde est suffisant
+
+            // RG_12: Vérifier que le solde est suffisant (lu sous verrou, donc à jour)
             if (compteSource.getSolde().compareTo(request.getMontant()) < 0) {
-                throw new RuntimeException("Solde insuffisant");
+                throw new TransferRejectedException("Solde insuffisant");
             }
-            
-            // Récupérer le compte destinataire avec verrou
-            CompteBancaire compteDestinataire = compteRepository.findByRibWithLock(request.getRibDestinataire())
-                    .orElseThrow(() -> new RuntimeException("Compte destinataire non trouvé"));
-            
+
             // Vérifier que le compte destinataire est ouvert
             if (compteDestinataire.getStatut() != StatutCompte.OUVERT) {
-                throw new RuntimeException("Le compte destinataire n'est pas actif");
+                throw new TransferRejectedException("Le compte destinataire n'est pas actif");
             }
-            
+
             LocalDateTime dateOperation = LocalDateTime.now();
             
             // Mise à jour des soldes sous protection des verrous DB
@@ -155,18 +191,59 @@ public class OperationService {
         }
     }
     
+    private CompteBancaire lockAccount(String rib, boolean isSource) {
+        return compteRepository.findByRibWithLock(rib)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        isSource ? "Compte source non trouvé" : "Compte destinataire non trouvé"));
+    }
+
+    private void verifierTitulaire(CompteBancaire compte) {
+        if (!compte.getClient().getUser().getUsername().equals(currentUsername())) {
+            throw new AccountAccessDeniedException("Vous n'avez pas accès à ce compte");
+        }
+    }
+
+    private String currentUsername() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || !authentication.isAuthenticated()) {
+            throw new AccountAccessDeniedException("Utilisateur non authentifié");
+        }
+        return authentication.getName();
+    }
+
+    private String storageKey(String idempotencyKey) {
+        return currentUsername() + ":" + idempotencyKey;
+    }
+
+    private String replay(IdempotentRequest saved, String fingerprint) {
+        if (!fingerprint.equals(saved.getRequestHash())) {
+            throw new IdempotencyConflictException("Cette clé d'idempotence a déjà servi pour un autre virement");
+        }
+        return saved.getResponseBody();
+    }
+
+    /** Empreinte SHA-256 du virement (comptes, montant, motif) pour reconnaître un vrai renvoi. */
+    private static String fingerprint(VirementRequest request) {
+        String canonical = String.join("|",
+                request.getRibSource(),
+                request.getRibDestinataire(),
+                request.getMontant().stripTrailingZeros().toPlainString(),
+                Objects.toString(request.getMotif(), ""));
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 indisponible", e);
+        }
+    }
+
     public DashboardResponse getDashboard(String rib, int page, int size) {
         CompteBancaire compte = compteRepository.findByRib(rib)
-                .orElseThrow(() -> new RuntimeException("Compte non trouvé"));
-        
+                .orElseThrow(() -> new ResourceNotFoundException("Compte non trouvé"));
+
         // Vérifier que l'utilisateur connecté est le propriétaire du compte
-        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-        String username = authentication.getName();
-        
-        if (!compte.getClient().getUser().getUsername().equals(username)) {
-            throw new RuntimeException("Vous n'avez pas accès à ce compte");
-        }
-        
+        verifierTitulaire(compte);
+
         Pageable pageable = PageRequest.of(page, size);
         Page<Operation> operationsPage = operationRepository.findByCompteIdOrderByDateOperationDesc(
                 compte.getId(), pageable);
@@ -207,10 +284,14 @@ public class OperationService {
         return getDashboard(compte.getRib(), page, size);
     }
     
+    @Transactional(readOnly = true)
     public List<OperationResponse> getTop10Operations(String rib) {
         CompteBancaire compte = compteRepository.findByRib(rib)
-                .orElseThrow(() -> new RuntimeException("Compte non trouvé"));
-        
+                .orElseThrow(() -> new ResourceNotFoundException("Compte non trouvé"));
+
+        // Seul le titulaire peut consulter l'historique de son compte
+        verifierTitulaire(compte);
+
         return operationRepository.findTop10ByCompteIdOrderByDateOperationDesc(compte.getId())
                 .stream()
                 .map(op -> modelMapper.map(op, OperationResponse.class))

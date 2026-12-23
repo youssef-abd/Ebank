@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { virementService, dashboardService } from '../services/services';
 import Navbar from '../components/Navbar';
@@ -16,6 +16,10 @@ const Virement = () => {
     const [success, setSuccess] = useState('');
     const [solde, setSolde] = useState(0);
     const [comptes, setComptes] = useState([]);
+    // Clé d'idempotence du virement en cours : la même clé est renvoyée si l'utilisateur
+    // réessaie après une erreur réseau, pour que le serveur ne débite qu'une fois.
+    // Elle est oubliée après un succès ou dès que le formulaire change (nouveau virement).
+    const idempotencyKeyRef = useRef(null);
 
     useEffect(() => {
         loadUserAccounts();
@@ -39,6 +43,7 @@ const Virement = () => {
 
     const handleChange = (e) => {
         const { name, value } = e.target;
+        idempotencyKeyRef.current = null;
         setFormData(prev => ({ ...prev, [name]: value }));
     };
 
@@ -46,6 +51,7 @@ const Virement = () => {
         const selectedRib = e.target.value;
         const selectedAccount = comptes.find(c => c.rib === selectedRib);
         if (selectedAccount) {
+            idempotencyKeyRef.current = null;
             setFormData(prev => ({ ...prev, ribSource: selectedRib }));
             setSolde(selectedAccount.solde);
         }
@@ -64,13 +70,13 @@ const Virement = () => {
             return;
         }
 
-        // Génération d'une clé d'idempotence unique pour cette tentative
-        // Dans une app de prod, on la garderait en cas de retry
-        const idempotencyKey = crypto.randomUUID();
-        console.log("Envoi du virement avec la clé d'idempotence:", idempotencyKey);
+        if (!idempotencyKeyRef.current) {
+            idempotencyKeyRef.current = crypto.randomUUID();
+        }
 
         try {
-            await virementService.effectuerVirement(formData, idempotencyKey);
+            await virementService.effectuerVirement(formData, idempotencyKeyRef.current);
+            idempotencyKeyRef.current = null;
             setSuccess("Virement effectué avec succès !");
             setFormData(prev => ({
                 ...prev,
