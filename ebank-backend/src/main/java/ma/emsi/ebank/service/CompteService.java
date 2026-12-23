@@ -25,41 +25,56 @@ public class CompteService {
     
     private final CompteBancaireRepository compteRepository;
     private final ClientRepository clientRepository;
+    private final AuditService auditService;
     private final ModelMapper modelMapper;
     
-    @Transactional
+    /**
+     * Crée un nouveau compte bancaire pour un client.
+     * La transaction garantit que la création du compte et l'allocation initiale de fonds
+     * (3000 MAD) sont indissociables. Si une étape échoue, aucun compte n'est créé.
+     */
+    @Transactional(rollbackFor = Exception.class)
     public CompteResponse createCompte(CompteRequest request) {
-        // RG_8: Vérifier que le numéro d'identité existe
-        Client client = clientRepository.findByNumeroIdentite(request.getNumeroIdentite())
-                .orElseThrow(() -> new RuntimeException("Le numéro d'identité n'existe pas"));
-        
-        // RG_9: Valider le RIB
-        if (!isValidRib(request.getRib())) {
-            throw new RuntimeException("Le RIB n'est pas valide");
+        try {
+            // RG_8: Vérifier que le numéro d'identité existe
+            Client client = clientRepository.findByNumeroIdentite(request.getNumeroIdentite())
+                    .orElseThrow(() -> new RuntimeException("Le numéro d'identité n'existe pas"));
+            
+            // RG_9: Valider le RIB
+            if (!isValidRib(request.getRib())) {
+                throw new RuntimeException("Le RIB n'est pas valide");
+            }
+            
+            // Vérifier que le RIB n'existe pas déjà
+            if (compteRepository.existsByRib(request.getRib())) {
+                throw new RuntimeException("Le RIB existe déjà");
+            }
+            
+            // Création du compte et dotation initiale (RG_10)
+            CompteBancaire compte = new CompteBancaire();
+            compte.setRib(request.getRib());
+            compte.setClient(client);
+            compte.setSolde(new BigDecimal(3000)); // Allocation initiale de 3000 MAD
+            compte.setStatut(StatutCompte.OUVERT);
+            compte.setDateCreation(LocalDateTime.now());
+            
+            compte = compteRepository.save(compte);
+            
+            // Audit: Enregistrement de la création réussie
+            auditService.log("ACCOUNT_CREATION", compte.getRib(), "SUCCESS", "Initial balance: 3000 MAD");
+            
+            log.info("Compte bancaire créé: RIB={}, Client={}", compte.getRib(), client.getNumeroIdentite());
+            
+            CompteResponse response = modelMapper.map(compte, CompteResponse.class);
+            response.setClientNom(client.getNom());
+            response.setClientPrenom(client.getPrenom());
+            
+            return response;
+        } catch (Exception e) {
+            // Note: En mode production, on pourrait aussi logger les failure dans une transaction séparée (Propagation.REQUIRES_NEW)
+            // mais ici on reste simple : si ça crash, tout est annulé.
+            throw e;
         }
-        
-        // Vérifier que le RIB n'existe pas déjà
-        if (compteRepository.existsByRib(request.getRib())) {
-            throw new RuntimeException("Le RIB existe déjà");
-        }
-        
-        // Créer le compte
-        CompteBancaire compte = new CompteBancaire();
-        compte.setRib(request.getRib());
-        compte.setClient(client);
-        compte.setSolde(new BigDecimal(3000));
-        compte.setStatut(StatutCompte.OUVERT); // RG_10: Statut OUVERT par défaut
-        compte.setDateCreation(LocalDateTime.now());
-        
-        compte = compteRepository.save(compte);
-        
-        log.info("Compte bancaire créé: RIB={}, Client={}", compte.getRib(), client.getNumeroIdentite());
-        
-        CompteResponse response = modelMapper.map(compte, CompteResponse.class);
-        response.setClientNom(client.getNom());
-        response.setClientPrenom(client.getPrenom());
-        
-        return response;
     }
     
     public List<CompteResponse> getComptesByClient(Long clientId) {

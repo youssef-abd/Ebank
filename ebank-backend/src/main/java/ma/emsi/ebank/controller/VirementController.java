@@ -18,8 +18,11 @@ public class VirementController {
     
     @PostMapping
     @PreAuthorize("hasRole('CLIENT')")
-    public ResponseEntity<String> effectuerVirement(@Valid @RequestBody VirementRequest request) {
-        operationService.effectuerVirement(request);
-        return ResponseEntity.ok("Virement effectué avec succès");
+    public ResponseEntity<String> effectuerVirement(
+            @Valid @RequestBody VirementRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+        
+        String response = operationService.effectuerVirementIdempotent(request, idempotencyKey);
+        return ResponseEntity.ok(response);
     }
 }

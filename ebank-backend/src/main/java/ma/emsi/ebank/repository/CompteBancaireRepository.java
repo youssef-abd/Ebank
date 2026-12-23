@@ -11,6 +11,11 @@ import java.util.Optional;
 @Repository
 public interface CompteBancaireRepository extends JpaRepository<CompteBancaire, Long> {
     Optional<CompteBancaire> findByRib(String rib);
+
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT c FROM CompteBancaire c WHERE c.rib = :rib")
+    Optional<CompteBancaire> findByRibWithLock(String rib);
+
     boolean existsByRib(String rib);
     List<CompteBancaire> findByClientId(Long clientId);
     

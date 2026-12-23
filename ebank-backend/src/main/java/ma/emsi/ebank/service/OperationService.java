@@ -8,6 +8,7 @@ import ma.emsi.ebank.dto.VirementRequest;
 import ma.emsi.ebank.entity.*;
 import ma.emsi.ebank.repository.ClientRepository;
 import ma.emsi.ebank.repository.CompteBancaireRepository;
+import ma.emsi.ebank.repository.IdempotentRequestRepository;
 import ma.emsi.ebank.repository.OperationRepository;
 import org.modelmapper.ModelMapper;
 import org.springframework.data.domain.Page;
@@ -31,70 +32,127 @@ public class OperationService {
     private final CompteBancaireRepository compteRepository;
     private final OperationRepository operationRepository;
     private final ClientRepository clientRepository;
+    private final IdempotentRequestRepository idempotencyRepository;
+    private final AuditService auditService;
     private final ModelMapper modelMapper;
     
-    @Transactional
+    /**
+     * Effectue un virement entre deux comptes bancaires avec support d'idempotence.
+     * Si une idempotencyKey est fournie, on vérifie si elle a déjà été traitée.
+     * Cela évite de débiter deux fois le client si sa connexion saute après l'envoi
+     * de la requête mais avant la réception de la réponse.
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public String effectuerVirementIdempotent(VirementRequest request, String idempotencyKey) {
+        // Design: Idempotence Strategy
+        // 1. Si pas de clé, on traite normalement (non-idempotent)
+        // 2. Si clé présente, on vérifie en DB
+        // 3. Si trouvée, on retourne la réponse mémorisée
+        // 4. Si nouvelle, on exécute et on mémorise le succès
+        
+        if (idempotencyKey != null) {
+            var existing = idempotencyRepository.findById(idempotencyKey);
+            if (existing.isPresent()) {
+                log.info("Clé d'idempotence détectée: {}. Retour de la réponse mémorisée.", idempotencyKey);
+                return existing.get().getResponseBody();
+            }
+        }
+
+        // Exécution du virement (logique existante encapsulée)
+        effectuerVirement(request);
+
+        String successMessage = "Virement effectué avec succès";
+
+        // Mémorisation de la clé pour 24 heures
+        if (idempotencyKey != null) {
+            IdempotentRequest ir = IdempotentRequest.builder()
+                    .idempotencyKey(idempotencyKey)
+                    .responseBody(successMessage)
+                    .statusCode(200)
+                    .expiresAt(LocalDateTime.now().plusDays(1))
+                    .build();
+            idempotencyRepository.save(ir);
+        }
+
+        return successMessage;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
     public void effectuerVirement(VirementRequest request) {
-        // Récupérer le compte source
-        CompteBancaire compteSource = compteRepository.findByRib(request.getRibSource())
-                .orElseThrow(() -> new RuntimeException("Compte source non trouvé"));
-        
-        // RG_11: Vérifier que le compte n'est pas bloqué ou clôturé
-        if (compteSource.getStatut() != StatutCompte.OUVERT) {
-            throw new RuntimeException("Le compte est " + compteSource.getStatut().name().toLowerCase());
+        try {
+            // Utilisation du verrouillage pessimiste (PESSIMISTIC_WRITE)
+            // Cela garantit que si deux virements concurrents touchent le même compte,
+            // ils seront traités l'un après l'autre, évitant les "lost updates" ou
+            // les dépassements de solde non détectés.
+            
+            // Récupérer le compte source avec verrou
+            CompteBancaire compteSource = compteRepository.findByRibWithLock(request.getRibSource())
+                    .orElseThrow(() -> new RuntimeException("Compte source non trouvé"));
+            
+            // RG_11: Vérifier que le compte n'est pas bloqué ou clôturé
+            if (compteSource.getStatut() != StatutCompte.OUVERT) {
+                throw new RuntimeException("Le compte est " + compteSource.getStatut().name().toLowerCase());
+            }
+            
+            // RG_12: Vérifier que le solde est suffisant
+            if (compteSource.getSolde().compareTo(request.getMontant()) < 0) {
+                throw new RuntimeException("Solde insuffisant");
+            }
+            
+            // Récupérer le compte destinataire avec verrou
+            CompteBancaire compteDestinataire = compteRepository.findByRibWithLock(request.getRibDestinataire())
+                    .orElseThrow(() -> new RuntimeException("Compte destinataire non trouvé"));
+            
+            // Vérifier que le compte destinataire est ouvert
+            if (compteDestinataire.getStatut() != StatutCompte.OUVERT) {
+                throw new RuntimeException("Le compte destinataire n'est pas actif");
+            }
+            
+            LocalDateTime dateOperation = LocalDateTime.now();
+            
+            // Mise à jour des soldes sous protection des verrous DB
+            compteSource.setSolde(compteSource.getSolde().subtract(request.getMontant()));
+            compteSource.setDateDerniereOperation(dateOperation);
+            
+            compteDestinataire.setSolde(compteDestinataire.getSolde().add(request.getMontant()));
+            compteDestinataire.setDateDerniereOperation(dateOperation);
+            
+            // RG_15: Préparation de la traçabilité
+            Operation operationDebit = new Operation();
+            operationDebit.setIntitule("Virement vers " + request.getRibDestinataire());
+            operationDebit.setType(TypeOperation.DEBIT);
+            operationDebit.setMontant(request.getMontant());
+            operationDebit.setDateOperation(dateOperation);
+            operationDebit.setMotif(request.getMotif());
+            operationDebit.setRibDestinataire(request.getRibDestinataire());
+            operationDebit.setCompte(compteSource);
+            
+            Operation operationCredit = new Operation();
+            operationCredit.setIntitule("Virement en votre faveur de " + request.getRibSource());
+            operationCredit.setType(TypeOperation.CREDIT);
+            operationCredit.setMontant(request.getMontant());
+            operationCredit.setDateOperation(dateOperation);
+            operationCredit.setMotif(request.getMotif());
+            operationCredit.setRibDestinataire(request.getRibSource());
+            operationCredit.setCompte(compteDestinataire);
+            
+            // Application atomique des changements en base de données
+            compteRepository.save(compteSource);
+            compteRepository.save(compteDestinataire);
+            operationRepository.save(operationDebit);
+            operationRepository.save(operationCredit);
+            
+            // Audit: Tracement du virement réussi
+            auditService.log("TRANSFER", request.getRibSource(), "SUCCESS", 
+                    "Amount: " + request.getMontant() + " MAD to " + request.getRibDestinataire());
+            
+            log.info("Virement effectué: {} -> {}, Montant: {}", 
+                    request.getRibSource(), request.getRibDestinataire(), request.getMontant());
+        } catch (Exception e) {
+            // Le log d'audit n'est pas persisté ici car la transaction globale (effectuerVirement) 
+            // fait un rollback en cas d'exception.
+            throw e;
         }
-        
-        // RG_12: Vérifier que le solde est suffisant
-        if (compteSource.getSolde().compareTo(request.getMontant()) < 0) {
-            throw new RuntimeException("Solde insuffisant");
-        }
-        
-        // Récupérer le compte destinataire
-        CompteBancaire compteDestinataire = compteRepository.findByRib(request.getRibDestinataire())
-                .orElseThrow(() -> new RuntimeException("Compte destinataire non trouvé"));
-        
-        // Vérifier que le compte destinataire est ouvert
-        if (compteDestinataire.getStatut() != StatutCompte.OUVERT) {
-            throw new RuntimeException("Le compte destinataire n'est pas actif");
-        }
-        
-        LocalDateTime dateOperation = LocalDateTime.now();
-        
-        // RG_13: Débiter le compte source
-        compteSource.setSolde(compteSource.getSolde().subtract(request.getMontant()));
-        compteSource.setDateDerniereOperation(dateOperation);
-        
-        // RG_14: Créditer le compte destinataire
-        compteDestinataire.setSolde(compteDestinataire.getSolde().add(request.getMontant()));
-        compteDestinataire.setDateDerniereOperation(dateOperation);
-        
-        // RG_15: Tracer l'opération de débit
-        Operation operationDebit = new Operation();
-        operationDebit.setIntitule("Virement vers " + request.getRibDestinataire());
-        operationDebit.setType(TypeOperation.DEBIT);
-        operationDebit.setMontant(request.getMontant());
-        operationDebit.setDateOperation(dateOperation);
-        operationDebit.setMotif(request.getMotif());
-        operationDebit.setRibDestinataire(request.getRibDestinataire());
-        operationDebit.setCompte(compteSource);
-        
-        // RG_15: Tracer l'opération de crédit
-        Operation operationCredit = new Operation();
-        operationCredit.setIntitule("Virement en votre faveur de " + request.getRibSource());
-        operationCredit.setType(TypeOperation.CREDIT);
-        operationCredit.setMontant(request.getMontant());
-        operationCredit.setDateOperation(dateOperation);
-        operationCredit.setMotif(request.getMotif());
-        operationCredit.setRibDestinataire(request.getRibSource());
-        operationCredit.setCompte(compteDestinataire);
-        
-        compteRepository.save(compteSource);
-        compteRepository.save(compteDestinataire);
-        operationRepository.save(operationDebit);
-        operationRepository.save(operationCredit);
-        
-        log.info("Virement effectué: {} -> {}, Montant: {}", 
-                request.getRibSource(), request.getRibDestinataire(), request.getMontant());
     }
     
     public DashboardResponse getDashboard(String rib, int page, int size) {

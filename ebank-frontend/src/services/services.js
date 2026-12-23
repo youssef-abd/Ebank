@@ -99,8 +99,16 @@ export const dashboardService = {
 };
 
 export const virementService = {
-    effectuerVirement: async (virementData) => {
-        const response = await api.post('/virement', virementData);
+    effectuerVirement: async (virementData, idempotencyKey) => {
+        const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+        const response = await api.post('/virement', virementData, { headers });
+        return response.data;
+    },
+};
+
+export const auditService = {
+    getAllLogs: async () => {
+        const response = await api.get('/audit');
         return response.data;
     },
 };

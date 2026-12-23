@@ -64,8 +64,13 @@ const Virement = () => {
             return;
         }
 
+        // Génération d'une clé d'idempotence unique pour cette tentative
+        // Dans une app de prod, on la garderait en cas de retry
+        const idempotencyKey = crypto.randomUUID();
+        console.log("Envoi du virement avec la clé d'idempotence:", idempotencyKey);
+
         try {
-            await virementService.effectuerVirement(formData);
+            await virementService.effectuerVirement(formData, idempotencyKey);
             setSuccess("Virement effectué avec succès !");
             setFormData(prev => ({
                 ...prev,

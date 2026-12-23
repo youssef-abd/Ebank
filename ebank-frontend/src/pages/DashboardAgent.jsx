@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { clientService, compteService } from '../services/services';
+import { clientService, compteService, auditService } from '../services/services';
 import Navbar from '../components/Navbar';
 import './DashboardAgent.css';
 
@@ -8,6 +8,7 @@ const DashboardAgent = () => {
     const [activeTab, setActiveTab] = useState('accueil');
     const [clients, setClients] = useState([]);
     const [comptes, setComptes] = useState([]);
+    const [auditLogs, setAuditLogs] = useState([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
 
@@ -16,6 +17,8 @@ const DashboardAgent = () => {
             loadClients();
         } else if (activeTab === 'comptes') {
             loadComptes();
+        } else if (activeTab === 'audit') {
+            loadAuditLogs();
         }
     }, [activeTab]);
 
@@ -38,6 +41,18 @@ const DashboardAgent = () => {
             setComptes(data);
         } catch (err) {
             setError("Impossible de charger la liste des comptes");
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const loadAuditLogs = async () => {
+        try {
+            setLoading(true);
+            const data = await auditService.getAllLogs();
+            setAuditLogs(data);
+        } catch (err) {
+            setError("Impossible de charger la piste d'audit");
         } finally {
             setLoading(false);
         }
@@ -91,6 +106,16 @@ const DashboardAgent = () => {
                 </div>
                 <h3>Liste Comptes</h3>
                 <p>Consulter tous les comptes bancaires.</p>
+            </div>
+
+            <div className="menu-card pointer" onClick={() => setActiveTab('audit')}>
+                <div className="menu-icon bg-success-100 text-success-600">
+                    <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    </svg>
+                </div>
+                <h3>Piste d'Audit</h3>
+                <p>Vérifier les logs de sécurité et actions critiques.</p>
             </div>
         </div>
     );
@@ -181,6 +206,50 @@ const DashboardAgent = () => {
         </div>
     );
 
+    const renderAuditLogs = () => (
+        <div className="list-container fade-in">
+            <div className="list-header">
+                <h2>Piste d'Audit (Security Logs)</h2>
+                <button onClick={loadAuditLogs} className="btn btn-outline btn-sm">Actualiser</button>
+            </div>
+            <div className="table-responsive">
+                <table className="table">
+                    <thead>
+                        <tr>
+                            <th>Horodatage</th>
+                            <th>Acteur</th>
+                            <th>Action</th>
+                            <th>Cible</th>
+                            <th>Résultat</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {auditLogs.map(log => (
+                            <tr key={log.id}>
+                                <td className="text-muted" style={{ fontSize: '0.85rem' }}>
+                                    {new Date(log.timestamp).toLocaleString('fr-FR')}
+                                </td>
+                                <td><span className="badge badge-info">{log.actor}</span></td>
+                                <td><strong>{log.action}</strong></td>
+                                <td className="font-mono">{log.target}</td>
+                                <td>
+                                    <span className={`status-pill ${log.outcome === 'SUCCESS' ? 'status-success' : 'status-error'}`}>
+                                        {log.outcome}
+                                    </span>
+                                </td>
+                            </tr>
+                        ))}
+                        {auditLogs.length === 0 && (
+                            <tr>
+                                <td colSpan="5" className="text-center">Aucun log d'audit trouvé</td>
+                            </tr>
+                        )}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    );
+
     return (
         <>
             <Navbar />
@@ -204,6 +273,12 @@ const DashboardAgent = () => {
                     >
                         Comptes
                     </button>
+                    <button
+                        className={`tab-btn ${activeTab === 'audit' ? 'active' : ''}`}
+                        onClick={() => setActiveTab('audit')}
+                    >
+                        Audit
+                    </button>
                 </div>
 
                 <div className="dashboard-content">
@@ -213,6 +288,7 @@ const DashboardAgent = () => {
                     {!loading && activeTab === 'accueil' && renderAccueil()}
                     {!loading && activeTab === 'clients' && renderClientsList()}
                     {!loading && activeTab === 'comptes' && renderComptesList()}
+                    {!loading && activeTab === 'audit' && renderAuditLogs()}
                 </div>
             </div>
         </>

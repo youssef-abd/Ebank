@@ -42,7 +42,32 @@ Le projet a été conçu en respectant les principes d'architecture logicielle m
 
 ---
 
-## 🚀 Installation et Lancement
+## �️ Failure Scenarios & Guarantees
+
+Cette section détaille la robustesse technique de l'application face aux erreurs critiques.
+
+### 1. Atomicité des Virements
+Chaque mouvement d'argent est protégé par une frontière `@Transactional` explicite. 
+- **Garantie** : Si le système plante entre le débit du compte A et le crédit du compte B, la base de données effectue un **rollback** automatique.
+- **Résultat** : Aucun solde n'est mis à jour tant que l'intégralité de l'opération (débit, crédit, traçabilité, audit) n'a pas réussi.
+
+### 2. Protection contre les Doubles Débits (Idempotence)
+Le module de virement accepte un header `Idempotency-Key`.
+- **Garantie** : Si une requête est renvoyée (retry) avec la même clé après un timeout réseau, le système détecte le doublon.
+- **Résultat** : Le virement n'est exécuté qu'une seule fois, et la réponse originale est retournée au client.
+
+### 3. Piste d'Audit Immuable
+Toutes les actions sensibles (création de compte, transfert) génèrent un `AuditLog` en base de données.
+- **Garantie** : Le log est écrit dans la même transaction que l'acte métier.
+- **Résultat** : Si l'action bancaire est enregistrée, la preuve de "qui a fait quoi" l'est également, de manière indissociable.
+
+### 4. Limitations Actuelles (Non supporté)
+- **Transactions Distribuées** : Ce projet utilise une base unique. Dans une architecture microservices avec plusieurs bases, un pattern *Saga* ou *TCC* serait nécessaire.
+- **Verrouillage Distribué** : Les accès concurrents massifs sur un même compte reposent sur le locking JPA standard. Pour une échelle mondiale, un verrouillage distribué (type Redis/Redlock) serait préférable.
+
+---
+
+## �🚀 Installation et Lancement
 
 ### Prérequis
 *   **Java JDK 17+**

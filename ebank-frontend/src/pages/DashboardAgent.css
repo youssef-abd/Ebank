@@ -180,3 +180,32 @@
 .text-center {
     text-align: center;
 }
+
+.status-pill {
+    padding: 0.25rem 0.75rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.status-success {
+    background-color: #dcfce7;
+    color: #166534;
+}
+
+.status-error {
+    background-color: #fee2e2;
+    color: #991b1b;
+}
+
+.bg-success-100 {
+    background-color: #dcfce7;
+}
+
+.text-success-600 {
+    color: #166534;
+}
+
+.text-muted {
+    color: var(--gray-500);
+}
