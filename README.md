@@ -25,7 +25,25 @@ Le projet a été conçu en respectant les principes d'architecture logicielle m
 
 ---
 
+## 📸 Captures d'écran
+
+Données de démonstration fictives.
+
+| Connexion | Espace client : tableau de bord |
+|---|---|
+| ![Connexion](docs/screenshots/login.png) | ![Tableau de bord client](docs/screenshots/client-dashboard.png) |
+| **Espace client : virement** | **Agent : piste d'audit** |
+| ![Virement](docs/screenshots/client-transfer.png) | ![Piste d'audit](docs/screenshots/agent-audit.png) |
+| **Agent : comptes** | **Agent : clients** |
+| ![Comptes](docs/screenshots/agent-accounts.png) | ![Clients](docs/screenshots/agent-clients.png) |
+
+---
+
 ## 🛠️ Architecture Technique
+
+![Architecture : du navigateur à MySQL](docs/architecture.svg)
+
+*Diagramme généré avec [Archify](https://github.com/tt-a1i/archify) à partir du code source.*
 
 ### Backend (`ebank-backend`)
 *   **Core :** Java 17, Spring Boot 3.2.0
