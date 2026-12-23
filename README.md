@@ -3,7 +3,7 @@
 ![Status](https://img.shields.io/badge/Status-Completed-success) ![Java](https://img.shields.io/badge/Backend-Spring%20Boot%203-green) ![React](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-blue) ![Database](https://img.shields.io/badge/Database-MySQL-orange)
 
 ## 📋 Présentation du Projet
-eBank est une application bancaire "Full Stack" robuste et sécurisée. Elle permet à une banque de digitaliser ses services via deux interfaces distinctes : un **Portail Agent** pour la gestion de la clientèle et des comptes, et un **Espace Client** pour la consultation de solde et les virements.
+eBank est une application bancaire Full Stack robuste et sécurisée. Elle permet à une banque de digitaliser ses services via deux interfaces distinctes : un **Portail Agent** pour la gestion de la clientèle et des comptes, et un **Espace Client** pour la consultation de solde et les virements.
 
 Le projet a été conçu en respectant les principes d'architecture logicielle modernes (Architecture en couches, principes SOLID, Sécurité Stateless).
 
@@ -128,10 +128,6 @@ mvn test
 ```
 
 ---
-
-## 🤝 Contribution
-Ce projet est un projet académique. Les contributions sont les bienvenues pour l'améliorer !
-
 ---
 
 ## 📄 Licence
